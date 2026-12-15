@@ -89,7 +89,7 @@ void wake_quiescer_if_low(uint32_t prev) {
   }
 }
 
-bool try_enter_lock(int tid) {
+bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
   if (t_lock_depth > 0) {
     ++t_lock_depth;
     return true;
@@ -97,6 +97,9 @@ bool try_enter_lock(int tid) {
   uint32_t prev = g_quiesce.fetch_add(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
     if (tid != g_stopper_tid.load(std::memory_order_acquire)) {
+      // Relay a consumed FUTEX_WAKE while still counted in g_quiesce so quiesce_others()
+      // cannot return and let _exit() terminate this thread before the wake is delivered.
+      if (relay_word) syscall(SYS_futex, relay_word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
       uint32_t before = g_quiesce.fetch_sub(1, std::memory_order_acq_rel);
       wake_quiescer_if_low(before);
       return false;
@@ -183,10 +186,7 @@ void Lock::lock() {
     struct timespec ts = {0, kOwnerCheckNs};
     long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
     const int wait_errno = errno;
-    if (drop_quiesce && !try_enter_lock(tid_i)) {
-      // Relay a consumed FUTEX_WAKE before parking so another process's waiter does not
-      // sit until its owner-check timeout.
-      if (r == 0) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    if (drop_quiesce && !try_enter_lock(tid_i, r == 0 ? &s_ : nullptr)) {
       park_forever();
     }
     waited = true;
@@ -204,6 +204,20 @@ void Lock::lock() {
 void Lock::unlock() {
   uint32_t v = s_.exchange(0, std::memory_order_release);
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+  if (t_lock_depth > 0) {
+    if (t_lock_depth > 1) {
+      --t_lock_depth;
+    } else if (leave_outer_lock()) {
+      park_forever();
+    }
+  }
+}
+
+QuiesceGuard::QuiesceGuard() {
+  if (!try_enter_lock(gettid())) park_forever();
+}
+
+QuiesceGuard::~QuiesceGuard() {
   if (t_lock_depth > 0) {
     if (t_lock_depth > 1) {
       --t_lock_depth;

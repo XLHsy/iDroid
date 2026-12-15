@@ -314,6 +314,7 @@ int main() {
     uint64_t b;
     std::atomic<uint32_t> ready;
     std::atomic<uint32_t> waiter_started;
+    std::atomic<uint32_t> wake_word;
   };
   QuiesceShared* qs = shm::make<QuiesceShared>();
   const int recoveries_before = g_recoveries.load(std::memory_order_relaxed);
@@ -389,6 +390,109 @@ int main() {
          quiesce_recoveries, now() - qt0);
   if (quiesce_ok != kExitRounds || torn_state || quiesce_recoveries != 0) failures++;
 
+  // Verify shm::QuiesceGuard lets deferred post-unlock wakeups reach a surviving process
+  // before the sibling parks and the exiting process terminates.
+  qs->ready.store(0, std::memory_order_relaxed);
+  qs->wake_word.store(0, std::memory_order_relaxed);
+  fflush(stdout);
+  pid_t recv_proc = fork();
+  if (recv_proc == 0) {
+    while (qs->wake_word.load(std::memory_order_acquire) == 0) {
+      if (!shm::wait(&qs->wake_word, 0, 2000000000LL)) _exit(1);
+    }
+    _exit(qs->wake_word.load(std::memory_order_acquire) == 1 ? 0 : 1);
+  }
+  pid_t send_proc = fork();
+  if (send_proc == 0) {
+    auto deferred_sender = [](void* arg) -> void* {
+      auto* st = static_cast<QuiesceShared*>(arg);
+      st->outer.lock();
+      st->ready.store(1, std::memory_order_release);
+      usleep(3000);  // hold outer while main thread enters quiesce_others()
+      {
+        shm::QuiesceGuard guard;
+        st->outer.unlock();
+        usleep(2000);  // post-unlock deferred work must complete before parking
+        st->wake_word.store(1, std::memory_order_release);
+        shm::futex_wake_all(&st->wake_word);
+      }
+      return nullptr;
+    };
+    pthread_t th;
+    if (pthread_create(&th, nullptr, deferred_sender, qs) != 0) _exit(2);
+    while (qs->ready.load(std::memory_order_acquire) == 0) usleep(100);
+    shm::quiesce_others();
+    _exit(0);
+  }
+  int send_st = 0, recv_st = 0;
+  waitpid(send_proc, &send_st, 0);
+  waitpid(recv_proc, &recv_st, 0);
+  const bool deferred_ok = WIFEXITED(send_st) && WEXITSTATUS(send_st) == 0 &&
+                           WIFEXITED(recv_st) && WEXITSTATUS(recv_st) == 0 &&
+                           qs->wake_word.load(std::memory_order_acquire) == 1;
+  printf("quiesce_guard deferred wake: %s\n", deferred_ok ? "ok" : "FAILED");
+  if (!deferred_ok) failures++;
+
+  // Verify wake relay when an exiting process's blocked waiter competes with a surviving
+  // process waiting on the same contended shm::Lock.
+  const int relay_recoveries_before = g_recoveries.load(std::memory_order_relaxed);
+  constexpr int kRelayRounds = 12;
+  int relay_ok = 0;
+  for (int round = 0; round < kRelayRounds; ++round) {
+    qs->waiter_started.store(0, std::memory_order_relaxed);
+    qs->ready.store(0, std::memory_order_relaxed);
+    qs->blocked.lock();
+    fflush(stdout);
+    pid_t exiting = fork();
+    if (exiting == 0) {
+      shm::reset_after_fork();
+      auto blocked_sib = [](void* arg) -> void* {
+        auto* st = static_cast<QuiesceShared*>(arg);
+        st->waiter_started.store(1, std::memory_order_release);
+        shm::Hold hb(st->blocked);
+        return nullptr;
+      };
+      pthread_t th;
+      if (pthread_create(&th, nullptr, blocked_sib, qs) != 0) _exit(2);
+      while (qs->waiter_started.load(std::memory_order_acquire) == 0) usleep(100);
+      usleep(2000);
+      shm::quiesce_others();
+      usleep(3000);  // keep exiting process briefly alive so sibling can consume & relay wake
+      _exit(0);
+    }
+    pid_t survivor = fork();
+    if (survivor == 0) {
+      shm::reset_after_fork();
+      const int child_rec_before = g_recoveries.load(std::memory_order_relaxed);
+      qs->ready.store(1, std::memory_order_release);
+      {
+        shm::Hold hb(qs->blocked);
+        qs->a++;
+        qs->b++;
+      }
+      _exit(g_recoveries.load(std::memory_order_relaxed) == child_rec_before ? 0 : 3);
+    }
+    while (qs->waiter_started.load(std::memory_order_acquire) == 0 ||
+           qs->ready.load(std::memory_order_acquire) == 0) {
+      usleep(100);
+    }
+    usleep(3000);
+    qs->blocked.unlock();
+    int est = 0, sst = 0;
+    waitpid(exiting, &est, 0);
+    waitpid(survivor, &sst, 0);
+    {
+      shm::Hold hb(qs->blocked);
+    }
+    if (WIFEXITED(est) && WEXITSTATUS(est) == 0 && WIFEXITED(sst) && WEXITSTATUS(sst) == 0) {
+      relay_ok++;
+    }
+  }
+  const int relay_recoveries = g_recoveries.load(std::memory_order_relaxed) - relay_recoveries_before;
+  printf("quiesce wake relay: %d/%d rounds ok, recoveries=%d\n",
+         relay_ok, kRelayRounds, relay_recoveries);
+  if (relay_ok != kRelayRounds || relay_recoveries != 0 || qs->a != qs->b) failures++;
+
   // Verify shm::reset_after_fork() lets a child forked from an exiting parent acquire locks.
   const uint64_t before_reset = qs->a;
   bool reset_ok = false;
@@ -399,9 +503,11 @@ int main() {
     pid_t grand = fork();
     if (grand == 0) {
       shm::reset_after_fork();
-      shm::Hold h(qs->outer);
-      qs->a++;
-      qs->b++;
+      {
+        shm::Hold h(qs->outer);
+        qs->a++;
+        qs->b++;
+      }
       _exit(0);
     }
     int gst = 0;
@@ -410,8 +516,13 @@ int main() {
   }
   int mst = 0;
   waitpid(mid, &mst, 0);
+  const int reset_rec_before = g_recoveries.load(std::memory_order_relaxed);
+  {
+    shm::Hold h(qs->outer);
+  }
   reset_ok = WIFEXITED(mst) && WEXITSTATUS(mst) == 0 &&
-             qs->a == before_reset + 1 && qs->a == qs->b;
+             qs->a == before_reset + 1 && qs->a == qs->b &&
+             g_recoveries.load(std::memory_order_relaxed) == reset_rec_before;
   printf("reset_after_fork: %s\n", reset_ok ? "ok" : "FAILED");
   if (!reset_ok) failures++;
 

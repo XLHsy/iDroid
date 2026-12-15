@@ -54,6 +54,15 @@ void quiesce_others();
 // Clears process-local quiesce state in a forked child before it takes any shm::Lock.
 void reset_after_fork();
 
+// Retains process-local quiescence participation across post-unlock shared-state work
+// (such as flushing deferred IPC futex wakes and handles after releasing ipc::g->lock).
+struct QuiesceGuard {
+  QuiesceGuard();
+  ~QuiesceGuard();
+  QuiesceGuard(const QuiesceGuard&) = delete;
+  QuiesceGuard& operator=(const QuiesceGuard&) = delete;
+};
+
 // Shared futex helpers.
 void wake_all(std::atomic<uint32_t>* word);
 // Wakes waiters on *word without modifying *word (for unlock-before-wake after incrementing under lock).
