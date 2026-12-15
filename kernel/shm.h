@@ -46,6 +46,14 @@ struct Hold {
   Lock& l_;
 };
 
+// Process-local exit coordination: blocks sibling threads in this host process from
+// acquiring a new outermost shm::Lock and waits briefly for any sibling currently inside
+// a shm::Lock to finish and park on unlock, so _exit() does not abandon shared locks
+// mid-critical-section.
+void quiesce_others();
+// Clears process-local quiesce state in a forked child before it takes any shm::Lock.
+void reset_after_fork();
+
 // Shared futex helpers.
 void wake_all(std::atomic<uint32_t>* word);
 // Wakes waiters on *word without modifying *word (for unlock-before-wake after incrementing under lock).

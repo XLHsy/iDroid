@@ -5,6 +5,7 @@
 // holding it, and fcntl's advisory locks, whose owner a query reports as a guest pid.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,8 +24,11 @@
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
+static std::atomic<int> g_recoveries{0};
+
 namespace idroid {
 void logf(const char* fmt, ...) {
+  if (fmt && strstr(fmt, "recovered a lock")) g_recoveries.fetch_add(1, std::memory_order_relaxed);
   va_list ap;
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
@@ -262,7 +266,7 @@ int main() {
   s->lock.lock();
   s->lock.unlock();
 
-  // 5. Core macOS and iOS daemons are protected from memory-pressure shedding.
+  // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
       "/usr/libexec/hidd",
@@ -298,6 +302,118 @@ int main() {
       failures++;
     }
   }
+
+  // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested
+  //    locks and arena allocations) before _exit(), without stalling on a sibling blocked
+  //    on a lock held by another process, and shm::reset_after_fork() clears it in a child.
+  struct QuiesceShared {
+    shm::Lock outer;
+    shm::Lock inner;
+    shm::Lock blocked;
+    uint64_t a;
+    uint64_t b;
+    std::atomic<uint32_t> ready;
+    std::atomic<uint32_t> waiter_started;
+  };
+  QuiesceShared* qs = shm::make<QuiesceShared>();
+  const int recoveries_before = g_recoveries.load(std::memory_order_relaxed);
+  constexpr int kExitRounds = 40;
+  int quiesce_ok = 0;
+  bool torn_state = false;
+  double qt0 = now();
+  for (int round = 0; round < kExitRounds; ++round) {
+    qs->ready.store(0, std::memory_order_relaxed);
+    qs->waiter_started.store(0, std::memory_order_relaxed);
+    const uint64_t prev_a = qs->a;
+    qs->blocked.lock();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      shm::reset_after_fork();
+      auto hammer = [](void* arg) -> void* {
+        auto* st = static_cast<QuiesceShared*>(arg);
+        bool signaled = false;
+        while (true) {
+          shm::Hold h1(st->outer);
+          st->a++;
+          {
+            shm::Hold h2(st->inner);
+            void* tmp = shm::alloc(64);
+            shm::free(tmp);
+            for (int k = 0; k < 256; ++k) asm volatile("yield");
+          }
+          st->b++;
+          if (!signaled) {
+            signaled = true;
+            st->ready.fetch_add(1, std::memory_order_release);
+          }
+        }
+        return nullptr;
+      };
+      auto waiter = [](void* arg) -> void* {
+        auto* st = static_cast<QuiesceShared*>(arg);
+        st->waiter_started.store(1, std::memory_order_release);
+        shm::Hold hb(st->blocked);
+        return nullptr;
+      };
+      pthread_t threads[4];
+      for (int i = 0; i < 3; ++i) {
+        if (pthread_create(&threads[i], nullptr, hammer, qs) != 0) _exit(2);
+      }
+      if (pthread_create(&threads[3], nullptr, waiter, qs) != 0) _exit(2);
+      while (qs->ready.load(std::memory_order_acquire) < 3 ||
+             qs->waiter_started.load(std::memory_order_acquire) == 0) {
+        usleep(100);
+      }
+      usleep(500);
+      shm::quiesce_others();
+      _exit(0);
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    qs->blocked.unlock();
+    {
+      shm::Hold h1(qs->outer);
+      shm::Hold h2(qs->inner);
+      void* p = shm::alloc(64);
+      shm::free(p);
+      if (qs->a != qs->b) torn_state = true;
+      if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && qs->a == qs->b && qs->a > prev_a) {
+        quiesce_ok++;
+      }
+    }
+  }
+  const int quiesce_recoveries = g_recoveries.load(std::memory_order_relaxed) - recoveries_before;
+  printf("quiesce_others: %d/%d rounds ok, %llu ops, torn=%d, recoveries=%d, %.2f s\n",
+         quiesce_ok, kExitRounds, (unsigned long long)qs->a, torn_state ? 1 : 0,
+         quiesce_recoveries, now() - qt0);
+  if (quiesce_ok != kExitRounds || torn_state || quiesce_recoveries != 0) failures++;
+
+  // Verify shm::reset_after_fork() lets a child forked from an exiting parent acquire locks.
+  const uint64_t before_reset = qs->a;
+  bool reset_ok = false;
+  fflush(stdout);
+  pid_t mid = fork();
+  if (mid == 0) {
+    shm::quiesce_others();
+    pid_t grand = fork();
+    if (grand == 0) {
+      shm::reset_after_fork();
+      shm::Hold h(qs->outer);
+      qs->a++;
+      qs->b++;
+      _exit(0);
+    }
+    int gst = 0;
+    waitpid(grand, &gst, 0);
+    _exit(WIFEXITED(gst) && WEXITSTATUS(gst) == 0 ? 0 : 1);
+  }
+  int mst = 0;
+  waitpid(mid, &mst, 0);
+  reset_ok = WIFEXITED(mst) && WEXITSTATUS(mst) == 0 &&
+             qs->a == before_reset + 1 && qs->a == qs->b;
+  printf("reset_after_fork: %s\n", reset_ok ? "ok" : "FAILED");
+  if (!reset_ok) failures++;
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
